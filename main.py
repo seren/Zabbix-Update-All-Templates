@@ -345,6 +345,18 @@ def template_sources():
     ]
 
 
+def get_latest_template_version():
+    """Return the commit SHA for the official Zabbix release branch."""
+    branch = f"release/{zabbix_version}"
+    url = (
+        "https://api.github.com/repos/zabbix/zabbix/commits/"
+        f"{branch.replace('/', '%2F')}"
+    )
+    response = requests.get(url, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()["sha"]
+
+
 def download_file(url, source_name, filename):
     for attempt in range(3):
         response = requests.get(url, stream=True, timeout=REQUEST_TIMEOUT)
@@ -362,7 +374,7 @@ def download_file(url, source_name, filename):
             f.write(chunk)
 
 
-def extract_templates(filename):
+def extract_templates(filename, destination="templates"):
     # git.zabbix.com archive has templates/ in root, GitHub archive has <repo>-<branch>/templates/
     with ZipFile(filename, 'r') as zip_ref:
         members = [name for name in zip_ref.namelist() if 'templates' in name.split('/')[:2]]
@@ -372,36 +384,108 @@ def extract_templates(filename):
 
     parts = members[0].split('/')
     templates_dir = os.path.join("tmp", *parts[:parts.index('templates') + 1])
-    shutil.move(templates_dir, "templates")
+    shutil.move(templates_dir, destination)
 
 
 def download_templates():
-    print(f'Downloading all templates for Zabbix {zabbix_version}')
+    print(f'Checking official templates for Zabbix {zabbix_version}')
 
     name_zip_file = "zabbix.zip"
-    shutil.rmtree("templates", ignore_errors=True)
+    staging_dir = "templates.new"
+    backup_dir = "templates.old"
+
+    # Check whether the official release branch has changed.
+    # If GitHub is unavailable, use an existing local cache.
+    try:
+        latest_version = get_latest_template_version()
+    except Exception as e:
+        logging.warning(f"[TEMPLATE] Could not check latest template version: {e}")
+
+        if os.path.isdir("templates"):
+            print("Could not check for template updates; using cached templates")
+            return
+
+        print("Could not check template version; attempting an initial download")
+        latest_version = None
+
+    cache_version = (
+        f"{zabbix_version}:{latest_version}"
+        if latest_version else None
+    )
+
+    # Reuse the cache if it matches the latest official commit.
+    if cache_version and os.path.isdir("templates"):
+        try:
+            with open(os.path.join("templates", ".version"), "r", encoding="utf-8") as f:
+                cached_version = f.read().strip()
+
+            if cached_version == cache_version:
+                print("Cached templates are already up to date")
+                return
+
+        except OSError:
+            # A cache without a version marker is treated as stale.
+            pass
+
+    print("Downloading updated templates...")
 
     for source_name, url in template_sources():
         try:
             print(f'Downloading from {source_name}...')
             download_file(url, source_name, name_zip_file)
-            extract_templates(name_zip_file)
+
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            extract_templates(name_zip_file, staging_dir)
+
+            # Write the version marker before replacing the current cache.
+            if cache_version:
+                with open(
+                    os.path.join(staging_dir, ".version"),
+                    "w",
+                    encoding="utf-8"
+                ) as f:
+                    f.write(cache_version)
+
+            # Keep the existing cache until the new extraction is ready.
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            had_cache = os.path.isdir("templates")
+
+            if had_cache:
+                os.replace("templates", backup_dir)
+
+            try:
+                os.replace(staging_dir, "templates")
+            except Exception:
+                # Restore the previous cache if replacement fails.
+                if had_cache and os.path.isdir(backup_dir):
+                    os.replace(backup_dir, "templates")
+                raise
+
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
             logging.info(f'[TEMPLATE] Templates downloaded from {source_name}')
             print("Templates downloaded successfully")
             return
+
         except Exception as e:
             logging.error(f"Error downloading templates from {source_name}: {e}")
             print(f"Download from {source_name} failed: {e}")
-            shutil.rmtree("templates", ignore_errors=True)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
         finally:
             shutil.rmtree("tmp", ignore_errors=True)
+
             if os.path.exists(name_zip_file):
                 os.remove(name_zip_file)
 
+    if os.path.isdir("templates"):
+        print("Template download failed; keeping the existing cached templates")
+
 
 def check_templates():
-    if not os.path.exists('templates'):
-        download_templates()
+    # Always check the remote version; download_templates() will reuse
+    # the local cache if it is already up to date.
+    download_templates()
 
     if not os.path.exists('templates'):
         logging.error('[TEMPLATE] Templates are not downloaded')
@@ -504,8 +588,6 @@ def print_about():
 
 def exit_script():
     print("Closing the script...")
-    if os.path.exists("templates"):
-        shutil.rmtree("templates")
     quit()
 
 
