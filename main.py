@@ -11,6 +11,12 @@ from time import strftime, sleep
 from tabulate import tabulate
 from utils import zabbix_url, get_file, get_config_value, get_next_backup_id
 
+import difflib
+import itertools
+from typing import List, Iterator
+
+
+
 
 COMMANDS_LIST = [["help", "Show all commands"],
                  ["template list", "Show all templates and ID"],
@@ -443,6 +449,62 @@ def get_template_data(content, template_name):
 
 
 def compare_templates(downloaded, current):
+    class Sdiffer:
+        def __init__(self, max_width: int = 80, context: int = 3):
+            self._col_width = (max_width - 3) // 2
+            self._context = context
+            assert self._col_width > 0
+
+        def _fit(self, s: str) -> str:
+            s = s.rstrip()[:self._col_width]
+            return f"{s:<{self._col_width}}"
+
+        def sdiff(self, a: List[str], b: List[str]) -> Iterator[str]:
+            matcher = difflib.SequenceMatcher(None, a, b)
+
+            for group in matcher.get_grouped_opcodes(self._context):
+                for tag, i1, i2, j1, j2 in group:
+                    left_lines = a[i1:i2]
+                    right_lines = b[j1:j2]
+
+                    if tag == "equal":
+                        for offset, (left, right) in enumerate(
+                            zip(left_lines, right_lines)
+                        ):
+                            line_a = i1 + offset + 1
+                            line_b = j1 + offset + 1
+                            yield (
+                                f"{line_a:>5} {self._fit(left)}   "
+                                f"{line_b:>5} {self._fit(right)}"
+                            )
+
+                    else:
+                        for offset, (left, right) in enumerate(
+                            itertools.zip_longest(
+                                left_lines, right_lines, fillvalue=""
+                            )
+                        ):
+                            line_a = i1 + offset + 1 if offset < len(left_lines) else ""
+                            line_b = j1 + offset + 1 if offset < len(right_lines) else ""
+
+                            marker = {
+                                "replace": "|",
+                                "delete": "<",
+                                "insert": ">",
+                            }[tag]
+
+                            yield (
+                                f"{str(line_a):>5} {self._fit(left)} "
+                                f"{marker} "
+                                f"{str(line_b):>5} {self._fit(right)}"
+                            )
+
+                yield ""  # Separate distinct change groups
+
+        def print_sdiff(self, a: List[str], b: List[str]) -> None:
+            print("\n".join(self.sdiff(a, b)))
+
+
     downloaded = dict(downloaded)
     current = dict(current)
 
@@ -460,12 +522,9 @@ def compare_templates(downloaded, current):
     if downloaded_yaml == current_yaml:
         return None
 
-    return ''.join(difflib.unified_diff(
-        current_yaml.splitlines(keepends=True),
-        downloaded_yaml.splitlines(keepends=True),
-        fromfile="Zabbix server",
-        tofile="Latest download"
-    ))
+    sd = Sdiffer(200)
+    return "\n".join(sd.sdiff(current_yaml.splitlines(keepends=True), downloaded_yaml.splitlines(keepends=True)))
+
 
 
 def get_changed_templates():
@@ -482,6 +541,7 @@ def get_changed_templates():
                 continue
 
             filename = os.path.join(root, file)
+            print(f"Checking {filename}...")
 
             try:
                 content = get_file(filename)
