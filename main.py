@@ -4,6 +4,8 @@ import re
 import os
 import shutil
 import requests
+import difflib
+import yaml
 from zipfile import ZipFile
 from time import strftime, sleep
 from tabulate import tabulate
@@ -15,6 +17,8 @@ COMMANDS_LIST = [["help", "Show all commands"],
                  ["template update", "Update one template"],
                  ["template update all", "Update all templates"],
                  ["template update existing", "Update only templates that are in Zabbix"],
+                 ["template diff", "Show differences between downloaded and server templates"],
+                 ["template update changed", "Interactively update templates with differences"],
                  ["template add missing", "Add only templates that are not in Zabbix"],
                  ["backup create","Create backup of one template"],
                  ["backup create all", "Create backup of all templates"],
@@ -312,10 +316,7 @@ def restore_backup():
         print("Backup restoration cancelled")
 
 
-def update_template(filename):
-    print(f'Update: {filename}')
-    data_file = get_file(filename)
-
+def get_template_import_rules(update_linkage=False):
     rules = {
         "templates": {"createMissing": True, "updateExisting": True},
         "templateDashboards": {"createMissing": True, "updateExisting": True, "deleteMissing": True},
@@ -328,13 +329,27 @@ def update_template(filename):
         "valueMaps": {"createMissing": True, "updateExisting": True}
     }
 
+    if update_linkage:
+        rules["templateLinkage"]["deleteMissing"] = True
+
     if zabbix_version == '6.0':
         rules["groups"] = {"createMissing": True}
     else:
         rules["template_groups"] = {"createMissing": True, "updateExisting": True}
         rules["host_groups"] = {"createMissing": True}
 
+    return rules
+
+
+def update_template_content(data_file, update_linkage=False):
+    rules = get_template_import_rules(update_linkage)
     connect_api("configuration.import", {"format": "yaml", "rules": rules, "source": data_file})
+
+
+def update_template(filename):
+    print(f'Update: {filename}')
+    data_file = get_file(filename)
+    update_template_content(data_file)
 
 
 def template_sources():
@@ -414,6 +429,247 @@ def check_templates():
 def get_template_names(filename):
     content = get_file(filename)
     return [name.strip("'") for name in re.findall(r"^      template: (.+)$", content, re.M)]
+
+
+def get_template_data(content, template_name):
+    document = yaml.safe_load(content) if isinstance(content, str) else content
+    templates = document.get("zabbix_export", {}).get("templates", []) if document else []
+
+    for template in templates:
+        if template.get("template") == template_name:
+            return template
+
+    return None
+
+
+def compare_templates(downloaded, current):
+    downloaded = dict(downloaded)
+    current = dict(current)
+
+    # Parent-template order is not significant, so avoid reporting order-only changes.
+    for template in (downloaded, current):
+        if isinstance(template.get("templates"), list):
+            template["templates"] = sorted(
+                template["templates"],
+                key=lambda item: str(item.get("name", item.get("template", ""))).lower()
+            )
+
+    downloaded_yaml = yaml.safe_dump(downloaded, sort_keys=True, allow_unicode=True)
+    current_yaml = yaml.safe_dump(current, sort_keys=True, allow_unicode=True)
+
+    if downloaded_yaml == current_yaml:
+        return None
+
+    return ''.join(difflib.unified_diff(
+        current_yaml.splitlines(keepends=True),
+        downloaded_yaml.splitlines(keepends=True),
+        fromfile="Zabbix server",
+        tofile="Latest download"
+    ))
+
+
+def get_changed_templates():
+    if not check_templates():
+        return []
+
+    server_templates = connect_api("template.get", {"output": ["templateid", "host"]})
+    server_by_name = {template["host"]: template["templateid"] for template in server_templates}
+    changed = []
+
+    for root, dirs, files in os.walk("templates"):
+        for file in files:
+            if not file.endswith(".yaml"):
+                continue
+
+            filename = os.path.join(root, file)
+
+            try:
+                content = get_file(filename)
+                document = yaml.safe_load(content) or {}
+                downloaded_templates = document.get("zabbix_export", {}).get("templates", [])
+
+                for downloaded in downloaded_templates:
+                    template_name = downloaded.get("template")
+                    template_id = server_by_name.get(template_name)
+
+                    # Ignore downloaded templates that are not present on the server.
+                    if not template_id:
+                        continue
+
+                    current_content = connect_api(
+                        "configuration.export",
+                        {"options": {"templates": [template_id]}, "format": "yaml"}
+                    )
+                    current = get_template_data(current_content, template_name)
+
+                    if current is None:
+                        raise RuntimeError(
+                            f"Template {template_name} was not found in its server export"
+                        )
+
+                    diff = compare_templates(downloaded, current)
+                    if diff:
+                        changed.append({
+                            "name": template_name,
+                            "templateid": template_id,
+                            "filename": filename,
+                            "downloaded": downloaded,
+                            "diff": diff
+                        })
+
+            except Exception as e:
+                logging.error(f"[TEMPLATE] Error comparing {filename}: {e}")
+                print(f"Error comparing {filename}: {e}")
+
+    return changed
+
+
+def show_template_differences():
+    changed = get_changed_templates()
+
+    if not changed:
+        print("No template differences found")
+        return
+
+    print(f"Templates with differences: {len(changed)}")
+
+    for template in changed:
+        print(f"\n{'=' * terminal_width}")
+        print(template["name"])
+        print("=" * terminal_width)
+        print(template["diff"], end="")
+
+
+def get_template_dependencies(template_id, templates):
+    by_id = {template["templateid"]: template for template in templates}
+    children = {}
+
+    for template in templates:
+        for parent in template.get("parentTemplates", []):
+            children.setdefault(parent["templateid"], []).append(template["templateid"])
+
+    queue = [(template_id, [])]
+    visited = set()
+    affected_hosts = {}
+    affected_templates = {}
+
+    while queue:
+        current_id, chain = queue.pop(0)
+
+        if current_id in visited:
+            continue
+
+        visited.add(current_id)
+        current = by_id.get(current_id)
+
+        if not current:
+            continue
+
+        current_chain = chain + [current["name"]]
+
+        if current_id != template_id:
+            affected_templates[current_id] = (current["name"], current_chain)
+
+        for host in current.get("hosts", []):
+            affected_hosts[host["hostid"]] = (host["name"], current_chain)
+
+        for child_id in children.get(current_id, []):
+            queue.append((child_id, current_chain))
+
+    return affected_templates, affected_hosts
+
+
+def print_template_dependencies(template_id, templates):
+    dependent_templates, affected_hosts = get_template_dependencies(template_id, templates)
+
+    print("\n  Dependent templates:")
+    if dependent_templates:
+        for name, chain in sorted(
+            dependent_templates.values(), key=lambda item: item[0].lower()
+        ):
+            print(f"    {name}")
+            print(f"      via: {' -> '.join(chain)}")
+    else:
+        print("    None")
+
+    print("\n  Affected hosts:")
+    if affected_hosts:
+        for name, chain in sorted(
+            affected_hosts.values(), key=lambda item: item[0].lower()
+        ):
+            print(f"    {name}")
+            if len(chain) > 1:
+                print(f"      via: {' -> '.join(chain)}")
+            else:
+                print("      direct assignment")
+    else:
+        print("    None")
+
+
+def update_changed_templates():
+    changed = get_changed_templates()
+
+    if not changed:
+        print("No template differences found")
+        return
+
+    print(f"Templates with differences: {len(changed)}")
+
+    if not args.no_backup:
+        print("\nCreating backup of all templates before update")
+        create_backups()
+
+    templates = connect_api(
+        "template.get",
+        {
+            "output": ["templateid", "host", "name"],
+            "selectParentTemplates": ["templateid", "name"],
+            "selectHosts": ["hostid", "name"]
+        }
+    )
+
+    updated = 0
+    skipped = 0
+
+    for template in changed:
+        print(f"\n{'=' * terminal_width}")
+        print(template["name"])
+        print("=" * terminal_width)
+        print(template["diff"], end="")
+
+        print_template_dependencies(template["templateid"], templates)
+
+        while True:
+            choice = input("\nUpdate this template? [y/N/q]: ").strip().lower()
+            if choice in ("y", "n", "q", ""):
+                break
+            print("Please enter y, n or q")
+
+        if choice == "q":
+            print("Update cancelled")
+            break
+
+        if choice != "y":
+            skipped += 1
+            continue
+
+        try:
+            document = yaml.safe_load(get_file(template["filename"])) or {}
+            export = document.get("zabbix_export", {})
+            export["templates"] = [template["downloaded"]]
+
+            data_file = yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+            update_template_content(data_file, update_linkage=True)
+
+            updated += 1
+            logging.info(f'[TEMPLATE] Updated template {template["name"]}')
+            print(f'Updated template {template["name"]}')
+
+        except Exception as e:
+            logging.error(f'[TEMPLATE] Error updating {template["name"]}: {e}')
+            print(f'Error updating {template["name"]}: {e}')
+
+    print(f"\nTemplates updated: {updated}, skipped: {skipped}")
 
 
 def update_all_template(mode=None):
@@ -514,6 +770,8 @@ commands = {'help': help_command,
             'template update': update_one_template,
             'template update all': update_all_template,
             'template update existing': update_existing_templates,
+            'template diff': show_template_differences,
+            'template update changed': update_changed_templates,
             'template add missing': add_missing_templates,
             'backup create': create_one_backup,
             'backup create all': create_backups,
